@@ -68,7 +68,7 @@
   var odp = { cp: null, projekt: null, body: {} };
 
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
-  function img(b64, cls) { if (!b64 || !/^[A-Za-z0-9+\/=\s]+$/.test(b64)) return ''; return '<img class="' + esc(cls) + '" src="data:image/*;base64,' + b64.replace(/\s/g, '') + '" alt="" onclick="showImg(this.src); event.preventDefault();">'; }
+  function img(b64, cls) { if (!b64 || typeof b64 !== 'string' || !/^[A-Za-z0-9+\/=\s]+$/.test(b64)) return ''; return '<img class="' + esc(cls) + '" src="data:image/*;base64,' + b64.replace(/\s/g, '') + '" alt="" onclick="showImg(this.src); event.preventDefault();">'; }
   window.showImg = function (src) { document.getElementById('overlayImg').src = src; document.getElementById('overlay').classList.add('show'); };
   function rpc(fn, body) {
     return fetch(SB_URL + '/rest/v1/rpc/' + fn, {
@@ -117,28 +117,145 @@
     return html;
   }
 
-  // Súbory: stiahnu sa cez RPC (base64) a otvoria v novom okne.
-  window.otvorSubor = function (id, nazov, mime, btn) {
-    btn.disabled = true; var orig = btn.textContent; btn.textContent = 'Načítavam…';
-    rpc('schvalenie_subor', { p_token: token, p_id: id }).then(function (res) {
-      btn.disabled = false; btn.textContent = orig;
-      var b64 = res.j;
-      if (!res.ok || !b64) { alert('Súbor sa nepodarilo načítať. Skúste znova alebo kontaktujte firmu.'); return; }
-      var bin = atob(b64.replace(/\s/g, '')), arr = new Uint8Array(bin.length);
-      for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-      var blob = new Blob([arr], { type: mime || 'application/pdf' });
-      var url = URL.createObjectURL(blob);
-      var w = window.open(url, '_blank');
-      if (!w) { var a = document.createElement('a'); a.href = url; a.download = nazov; document.body.appendChild(a); a.click(); a.remove(); }
-    }).catch(function () { btn.disabled = false; btn.textContent = orig; alert('Súbor sa nepodarilo načítať.'); });
+  // Hodnota do CSS výberu v úvodzovkách (input[name="…"]) – úvodzovka ani
+  // spätná lomka z údajov výber nerozbije.
+  function sel(s) { return String(s == null ? '' : s).replace(/["\\]/g, '\\$&'); }
+
+  // V novom okne sa otvorí len PDF a bežný obrázok – iný typ (napr. text/html,
+  // image/svg+xml z databázy) by prehliadač vykonal ako stránku, preto sa
+  // ponúkne len na stiahnutie (bezpečnostná kontrola 4. 12. 2026).
+  var MIME_DO_OKNA = ['application/pdf', 'image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+  function mimeDoOkna(mime, nazov) {
+    var m = String(mime || '').toLowerCase().split(';')[0].trim();
+    if (!m && /\.pdf$/i.test(String(nazov || '').trim())) m = 'application/pdf';
+    return MIME_DO_OKNA.indexOf(m) >= 0 ? m : null;
+  }
+
+  // Súbory na GitHube (P-594): zašifrovaný blok je rozdelený na časti, spojené
+  // dajú nonce 12 B ‖ šifrovaný obsah ‖ značka 16 B (AES-256-GCM). Kľúč príde
+  // zo servera len s platným odkazom a nikam sa nevypisuje (ani do konzoly).
+  var PREDPONA_BLOBU = 'https://raw.githubusercontent.com/';
+  var HLASKY_SUBORU = {
+    prehliadac: 'Tento prehliadač súbor neotvorí – skúste Chrome, Edge alebo Safari v aktuálnej verzii.',
+    stiahnutie: 'Súbor sa nepodarilo načítať. Skúste to o chvíľu znova.',
+    poskodeny: 'Súbor je poškodený – požiadajte o nový odkaz.',
+    nacitanie: 'Súbor sa nepodarilo načítať. Skúste znova alebo kontaktujte firmu.'
   };
+  function chybaSuboru(kod) { var e = new Error(kod); e.kod = kod; return e; }
+  function b64NaBajty(s) {
+    var bin = atob(String(s).replace(/\s/g, '')), arr = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return arr;
+  }
+  function sifraPrehliadaca() { return (window.crypto && window.crypto.subtle) || null; }
+
+  // Časť sa sťahuje len z raw.githubusercontent.com cez https – inú adresu
+  // stránka odmietne a nič nestiahne.
+  function adresaBlobu(a) {
+    if (typeof a !== 'string' || a.indexOf(PREDPONA_BLOBU) !== 0) return false;
+    try { var u = new URL(a); return u.protocol === 'https:' && u.hostname === 'raw.githubusercontent.com'; } catch (e) { return false; }
+  }
+
+  // Bez prihlásenia, bez súborov cookie a bez vlastných hlavičiek; časti sa
+  // spoja za sebou v poradí z odpovede servera.
+  function stiahniCasti(casti) {
+    return Promise.all(casti.map(function (a) {
+      return fetch(a, { credentials: 'omit', cache: 'no-store' }).then(function (r) {
+        if (!r.ok) throw chybaSuboru('stiahnutie');
+        return r.arrayBuffer();
+      }, function () { throw chybaSuboru('stiahnutie'); });
+    })).then(function (kusy) {
+      var spolu = 0;
+      kusy.forEach(function (k) { spolu += k.byteLength; });
+      var blok = new Uint8Array(spolu), poz = 0;
+      kusy.forEach(function (k) { blok.set(new Uint8Array(k), poz); poz += k.byteLength; });
+      return blok;
+    });
+  }
+
+  // WebCrypto chce iv = prvých 12 B a zvyšok (šifrovaný obsah so značkou na
+  // konci) naraz.
+  function odsifruj(blok, klucB64) {
+    var subtle = sifraPrehliadaca();
+    if (!subtle) return Promise.reject(chybaSuboru('prehliadac'));
+    var kluc;
+    try { kluc = b64NaBajty(klucB64); } catch (e) { return Promise.reject(chybaSuboru('poskodeny')); }
+    if (kluc.length !== 32 || !blok || blok.length < 12 + 16) return Promise.reject(chybaSuboru('poskodeny'));
+    return subtle.importKey('raw', kluc, { name: 'AES-GCM' }, false, ['decrypt'])
+      .then(function (k) { return subtle.decrypt({ name: 'AES-GCM', iv: blok.subarray(0, 12), tagLength: 128 }, k, blok.subarray(12)); })
+      .then(function (obsah) { return new Uint8Array(obsah); }, function () { throw chybaSuboru('poskodeny'); });
+  }
+
+  // Server ešte nemá novú RPC (stránka zverejnená pred migráciou).
+  function neznamaFunkcia(res) {
+    var j = res.j || {};
+    return res.status === 404 || j.code === 'PGRST202' || /could not find the function/i.test(String(j.message || ''));
+  }
+
+  // Najprv schvalenie_subor_v2 ({typ:'b64', data} pre staré súbory v databáze,
+  // {typ:'blob', casti, kluc} pre zašifrované súbory na GitHube); keď na
+  // serveri nie je, stará schvalenie_subor (text base64) ako doteraz.
+  function nacitajSubor(id) {
+    return rpc('schvalenie_subor_v2', { p_token: token, p_id: id }).then(function (res) {
+      if (!res.ok && neznamaFunkcia(res)) {
+        return rpc('schvalenie_subor', { p_token: token, p_id: id }).then(function (st) {
+          if (!st.ok || !st.j || typeof st.j !== 'string') throw chybaSuboru('nacitanie');
+          return { bajty: b64NaBajty(st.j) };
+        });
+      }
+      var j = res.j;
+      if (!res.ok || !j || typeof j !== 'object') throw chybaSuboru('nacitanie');
+      if (j.typ === 'b64') {
+        if (!j.data || typeof j.data !== 'string') throw chybaSuboru('nacitanie');
+        return { bajty: b64NaBajty(j.data), mime: j.mime, nazov: j.nazov };
+      }
+      if (j.typ === 'blob') {
+        var casti = j.casti;
+        if (!Array.isArray(casti) || !casti.length || !casti.every(adresaBlobu) || typeof j.kluc !== 'string') throw chybaSuboru('nacitanie');
+        if (!sifraPrehliadaca()) throw chybaSuboru('prehliadac');
+        return stiahniCasti(casti)
+          .then(function (blok) { return odsifruj(blok, j.kluc); })
+          .then(function (bajty) { return { bajty: bajty, mime: j.mime, nazov: j.nazov }; });
+      }
+      throw chybaSuboru('nacitanie');
+    });
+  }
+
+  // PDF a obrázok sa otvoria v novom okne, ostatné sa stiahnu.
+  function otvorSubor(id, nazov, mime, btn) {
+    btn.disabled = true; var orig = btn.textContent; btn.textContent = 'Načítavam…';
+    nacitajSubor(id).then(function (s) {
+      btn.disabled = false; btn.textContent = orig;
+      var meno = nazov || s.nazov;
+      var typ = mimeDoOkna(mime || s.mime, meno);
+      var blob = new Blob([s.bajty], { type: typ || 'application/octet-stream' });
+      var url = URL.createObjectURL(blob);
+      var w = typ ? window.open(url, '_blank') : null;
+      if (!w) { var a = document.createElement('a'); a.href = url; a.download = String(meno || 'subor'); document.body.appendChild(a); a.click(); a.remove(); }
+    }).catch(function (e) {
+      btn.disabled = false; btn.textContent = orig;
+      var kod = e && e.kod;
+      alert(kod && HLASKY_SUBORU.hasOwnProperty(kod) ? HLASKY_SUBORU[kod] : HLASKY_SUBORU.nacitanie);
+    });
+  }
+
+  // Tlačidlo súboru: údaje len v data- atribútoch (cez esc), žiadny vložený
+  // kód – klik vybaví jeden spoločný poslucháč nižšie.
+  function suborTlacidlo(s, ikona) {
+    return '<button type="button" class="btn file" data-subor="' + esc(Number(s.id)) + '" data-nazov="' + esc(s.nazov) + '" data-mime="' + esc(s.mime || '') + '">' + ikona + esc(s.nazov) + (s.velkost ? ' <span class="muted">(' + esc(fmtSize(s.velkost)) + ')</span>' : '') + '</button>';
+  }
+  app.addEventListener('click', function (e) {
+    var btn = e.target && e.target.closest ? e.target.closest('button[data-subor]') : null;
+    if (!btn || !app.contains(btn) || btn.disabled) return;
+    otvorSubor(Number(btn.getAttribute('data-subor')), btn.getAttribute('data-nazov') || '', btn.getAttribute('data-mime') || '', btn);
+  });
 
   function suboryHtml(sekcia) {
     var list = (balik.subory || []).filter(function (s) { return s.sekcia === sekcia; });
     if (!list.length) return '<div class="muted">Bez priloženého súboru.</div>';
     return list.map(function (s) {
       if (s.dostupny === false) return '<div class="muted">' + esc(s.nazov) + ' (súbor už nie je dostupný online)</div>';
-      return '<button type="button" class="btn file" onclick="otvorSubor(' + Number(s.id) + ',' + JSON.stringify(String(s.nazov)).replace(/"/g, '&quot;') + ',' + JSON.stringify(String(s.mime || '')).replace(/"/g, '&quot;') + ', this)">📄 ' + esc(s.nazov) + (s.velkost ? ' <span class="muted">(' + fmtSize(s.velkost) + ')</span>' : '') + '</button>';
+      return suborTlacidlo(s, '📄 ');
     }).join('');
   }
 
@@ -149,7 +266,7 @@
     return '<div style="margin-top:6px">' + list.map(function (s) {
       if (s.dostupny === false) return '<div class="muted">' + esc(s.nazov) + ' (súbor už nie je dostupný online)</div>';
       var ikona = String(s.mime || '').indexOf('image/') === 0 ? '🖼️ ' : '📎 ';
-      return '<button type="button" class="btn file" onclick="otvorSubor(' + Number(s.id) + ',' + JSON.stringify(String(s.nazov)).replace(/"/g, '&quot;') + ',' + JSON.stringify(String(s.mime || '')).replace(/"/g, '&quot;') + ', this)">' + ikona + esc(s.nazov) + (s.velkost ? ' <span class="muted">(' + fmtSize(s.velkost) + ')</span>' : '') + '</button>';
+      return suborTlacidlo(s, ikona);
     }).join('') + '</div>';
   }
 
@@ -173,8 +290,9 @@
   }
 
   function bodHtml(b, i) {
-    var id = String(b.id);
-    var o = bodOdp(id);
+    // ID bodu ide do odpovedí ako je; do HTML (data-b, name, id) len cez esc.
+    var o = bodOdp(String(b.id));
+    var id = esc(String(b.id));
     var typ = b.typ || 'potvrdenie';
     var html = '<div class="card" id="bod-' + i + '"><div class="item-head"><div class="txt"><h2>' + (i + 1) + '. ' + esc(b.nazov) + (b.povinne === false ? '' : ' <span class="req">*</span>') + '</h2>';
     if (b.poznamka) html += '<div class="muted">' + esc(b.poznamka) + '</div>';
@@ -212,7 +330,10 @@
       html += '<div class="card"><div class="status warn"><b>Firma vám balík vrátila s komentárom:</b><br>' + esc(balik.komentar_firmy).replace(/\n/g, '<br>') + '</div><div class="muted">Prosíme, prezrite si upravené položky a odošlite schválenie znova.</div></div>';
     }
     html += '<div class="card"><div class="muted">Prosíme, prezrite si priložené dokumenty, odpovedzte na každú položku (alebo napíšte požiadavku), podpíšte sa a stlačte „Odoslať“. Položky označené <span class="req">*</span> sú povinné.</div></div>';
-    if (data.cp) html += sekciaHtml('cp', (data.cp.nazov || 'Cenová ponuka'), 'Otvorte si cenovú ponuku a potvrďte, či s ňou súhlasíte.');
+    // Balík s dodatkom k schválenej ponuke (P-588): veta hovorí o dodatku.
+    if (data.cp) html += sekciaHtml('cp', (data.cp.nazov || 'Cenová ponuka'), data.cp.dodatok === true
+      ? 'Otvorte si dodatok k cenovej ponuke a potvrďte, či s ním súhlasíte.'
+      : 'Otvorte si cenovú ponuku a potvrďte, či s ňou súhlasíte.');
     if (data.projekt) html += sekciaHtml('projekt', (data.projekt.nazov || 'Projekt'), 'Otvorte si projekt (výkresy, vizualizácie) a potvrďte, či s ním súhlasíte.');
     (data.body || []).forEach(function (b, i) { html += bodHtml(b, i); });
     var zk = data.zakaznik || {};
@@ -239,21 +360,21 @@
         var o = odp[t.dataset.s] || (odp[t.dataset.s] = { schvalene: null, poziadavka: '' });
         o.schvalene = t.dataset.v === 'ano';
         document.getElementById('rq-' + t.dataset.s).classList.toggle('hidden', o.schvalene);
-        if (o.schvalene) { o.poziadavka = ''; var ta = app.querySelector('textarea[data-s="' + t.dataset.s + '"]'); if (ta) ta.value = ''; }
+        if (o.schvalene) { o.poziadavka = ''; var ta = app.querySelector('textarea[data-s="' + sel(t.dataset.s) + '"]'); if (ta) ta.value = ''; }
       }
       if (t.dataset.b && (t.type === 'radio' || t.type === 'checkbox')) {
         var ob = bodOdp(t.dataset.b);
         if (t.dataset.v) {
           ob.potvrdene = t.dataset.v === 'ano';
           document.getElementById('rqb-' + t.dataset.b).classList.toggle('hidden', ob.potvrdene);
-          if (ob.potvrdene) { ob.poziadavka = ''; var tb = app.querySelector('textarea[data-b="' + t.dataset.b + '"][data-t="rq"]'); if (tb) tb.value = ''; }
+          if (ob.potvrdene) { ob.poziadavka = ''; var tb = app.querySelector('textarea[data-b="' + sel(t.dataset.b) + '"][data-t="rq"]'); if (tb) tb.value = ''; }
         } else if (t.dataset.t === 'vyber') { ob.vybrane = [t.dataset.m]; }
         else if (t.dataset.t === 'viacVyber') { if (t.checked) { if (ob.vybrane.indexOf(t.dataset.m) < 0) ob.vybrane.push(t.dataset.m); } else { ob.vybrane = ob.vybrane.filter(function (x) { return x !== t.dataset.m; }); } }
         else if (t.dataset.t === 'ano') { ob.anoNie = true; }
         else if (t.dataset.t === 'nie') { ob.anoNie = false; }
       }
       if ((t.type === 'radio' || t.type === 'checkbox') && t.name) {
-        Array.prototype.forEach.call(app.querySelectorAll('input[name="' + t.name + '"]'), function (inp) {
+        Array.prototype.forEach.call(app.querySelectorAll('input[name="' + sel(t.name) + '"]'), function (inp) {
           inp.parentNode.classList.toggle('sel', inp.checked);
           inp.parentNode.classList.toggle('rq', inp.checked && inp.dataset.v === 'nie');
         });
